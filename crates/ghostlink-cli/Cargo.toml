@@ -1,0 +1,16 @@
+[package]
+name = "ghostlink-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GhostLink CLI testing tool"
+
+[dependencies]
+ghostlink-core = { path = "../ghostlink-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+bytes = { workspace = true }
+uuid = { workspace = true }
