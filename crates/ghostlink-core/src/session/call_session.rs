@@ -79,7 +79,7 @@ impl CallSession {
     }
 
     /// Generate a ConnectionToken to send to the remote peer.
-    /// Uses the session's existing encryption key (not a new one).
+    /// Uses the session's existing encryption key.
     pub fn generate_token(&self) -> ConnectionToken {
         let mut token = ConnectionToken::new(
             self.call_id.clone(),
@@ -96,7 +96,6 @@ impl CallSession {
     }
 
     /// Accept an incoming call with a received ConnectionToken.
-    /// Returns error if the token contains an invalid key.
     pub async fn accept_call(
         call_id: String,
         call_type: CallType,
@@ -144,7 +143,7 @@ impl CallSession {
         *self.state.read().await
     }
 
-    /// Add a P2P path (after EchoPath probing succeeds)
+    /// Add a P2P path
     pub fn add_path(&self, remote_addr: std::net::SocketAddr) {
         let transport = self.transport.clone();
         self.path_manager.add_path(remote_addr, transport as Arc<dyn Transport>);
@@ -219,7 +218,7 @@ fn base64_decode(s: &str) -> Vec<u8> {
         }
         let val = if (b as usize) < 128 { TABLE[b as usize] } else { 255 };
         if val == 255 {
-            continue; // skip invalid characters
+            continue;
         }
         buf = (buf << 6) | val as u32;
         bits += 6;

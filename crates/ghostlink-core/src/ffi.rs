@@ -8,14 +8,62 @@ use std::ptr;
 use std::sync::Arc;
 use std::net::SocketAddr;
 
+use tracing::{info, warn};
+
 use crate::crypto::{GhostAddress, Cipher};
-use crate::session::{CallSession, CallType, CallState, ConnectionToken};
+use crate::session::{CallSession, CallType, CallState, CallEvent, ConnectionToken};
 use crate::transport::UdpTransport;
+
+/// Callback for media data received from the remote peer.
+/// Params: data pointer, data length, user_data
+pub type MediaCallback = extern "C" fn(data: *const u8, len: c_int, user_data: *mut std::ffi::c_void);
+
+/// Callback for call state changes.
+/// Params: new state (int), user_data
+pub type StateCallback = extern "C" fn(state: c_int, user_data: *mut std::ffi::c_void);
+
+/// Callback for log messages from Rust.
+/// Params: message (null-terminated string), user_data
+pub type LogCallback = extern "C" fn(msg: *const c_char, user_data: *mut std::ffi::c_void);
+
+/// Global log callback (shared across all sessions)
+static mut GLOBAL_LOG_CB: Option<(LogCallback, *mut std::ffi::c_void)> = None;
+
+/// Set a global log callback for Rust to send messages to Dart
+#[no_mangle]
+pub extern "C" fn ghostlink_set_log_callback(
+    callback: LogCallback,
+    user_data: *mut std::ffi::c_void,
+) {
+    unsafe {
+        GLOBAL_LOG_CB = Some((callback, user_data));
+    }
+}
+
+/// Send a log message to Dart via the registered callback.
+/// Permanently leaks the CString because the Dart listener callback executes asynchronously.
+pub fn rust_log(msg: &str) {
+    unsafe {
+        if let Some((cb, ud)) = GLOBAL_LOG_CB {
+            if let Ok(c_msg) = CString::new(msg) {
+                // Leak: the Dart listener callback runs later, so the string must outlive this call
+                let ptr = c_msg.into_raw();
+                cb(ptr, ud);
+                // DO NOT reclaim — the listener callback hasn't executed yet
+            }
+        }
+    }
+}
 
 /// Opaque handle to a CallSession
 pub struct GhostCallSession {
     pub session: CallSession,
     pub rt: tokio::runtime::Runtime,
+    pub media_cb: Option<MediaCallback>,
+    pub state_cb: Option<StateCallback>,
+    pub user_data: *mut std::ffi::c_void,
+    pub local_ip: Option<String>,
+    pub forward_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Opaque handle to UdpTransport
@@ -152,6 +200,9 @@ pub extern "C" fn ghostlink_create_call(
     encryption_key: *const u8,
     call_type: c_int,
     call_id_out: *mut c_char,
+    media_cb: Option<MediaCallback>,
+    state_cb: Option<StateCallback>,
+    user_data: *mut std::ffi::c_void,
 ) -> *mut GhostCallSession {
     if transport.is_null() || local_addr.is_null() || remote_addr.is_null() || encryption_key.is_null() {
         return ptr::null_mut();
@@ -166,6 +217,7 @@ pub extern "C" fn ghostlink_create_call(
     let remote_ghost = GhostAddress::from_bytes(remote_bytes.try_into().unwrap());
     let mut key = [0u8; 32];
     key.copy_from_slice(key_bytes);
+    rust_log(&format!("create_call: key={:02x}{:02x}{:02x}{:02x}..., len={}", key[0], key[1], key[2], key[3], key_bytes.len()));
 
     let ct = match call_type {
         1 => CallType::Voice,
@@ -189,7 +241,7 @@ pub extern "C" fn ghostlink_create_call(
         Err(_) => return ptr::null_mut(),
     };
 
-    let (session, _event_rx) = rt.block_on(CallSession::create_call(
+    let (session, event_rx) = rt.block_on(CallSession::create_call(
         call_id,
         ct,
         local_ghost,
@@ -198,7 +250,29 @@ pub extern "C" fn ghostlink_create_call(
         t.transport.clone(),
     ));
 
-    Box::into_raw(Box::new(GhostCallSession { session, rt }))
+    // Auto-transition to Connected since path probing is not yet implemented
+    // Start receiving UDP packets — MUST be inside block_on for tokio context
+    rt.block_on(async {
+        session.set_state(CallState::Connected).await;
+        session.start_recv_loop();
+    });
+
+    let mut handle = Box::new(GhostCallSession {
+        session,
+        rt,
+        media_cb,
+        state_cb,
+        user_data,
+        local_ip: None,
+        forward_handle: None,
+    });
+
+    // Spawn event forwarding task
+    let session_ptr = &*handle as *const GhostCallSession as usize;
+    let fwd_handle = handle.rt.spawn(forward_events(event_rx, session_ptr));
+    handle.forward_handle = Some(fwd_handle);
+
+    Box::into_raw(handle)
 }
 
 /// Generate ConnectionToken for outgoing call
@@ -209,12 +283,78 @@ pub extern "C" fn ghostlink_generate_token(session: *mut GhostCallSession) -> *m
         return ptr::null_mut();
     }
     let s = unsafe { &*session };
-    let token = s.session.generate_token();
+    let mut token = s.session.generate_token();
+
+    // If local IP was set, add it as an endpoint (replaces 0.0.0.0)
+    if let Some(ref ip) = s.local_ip {
+        if let Ok(addr) = format!("{}:{}", ip, s.session.transport_port()).parse::<SocketAddr>() {
+            // Clear the useless 0.0.0.0 endpoint and add the real one
+            token.sender_endpoints.clear();
+            token.add_endpoint(addr, "host", crate::packet::endpoint::NatType::Host);
+        }
+    }
+
     let json = token.to_json();
     match CString::new(json) {
         Ok(c) => c.into_raw(),
         Err(_) => ptr::null_mut(),
     }
+}
+
+/// Send a test UDP packet to verify connectivity.
+/// ip: target IP, port: target port
+/// Returns 0 on success
+#[no_mangle]
+pub extern "C" fn ghostlink_test_send(
+    session: *mut GhostCallSession,
+    ip: *const c_char,
+    port: c_uint,
+) -> c_int {
+    if session.is_null() || ip.is_null() {
+        return -1;
+    }
+    let s = unsafe { &*session };
+    let ip_str = match unsafe { CStr::from_ptr(ip) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return -2,
+    };
+    let addr: SocketAddr = match format!("{}:{}", ip_str, port).parse() {
+        Ok(a) => a,
+        Err(_) => return -3,
+    };
+
+    let test_data = b"ghostlink_test_packet";
+    let transport = s.session.get_transport();
+    use crate::transport::Transport;
+    match s.rt.block_on(Transport::send_to(&*transport, test_data, addr)) {
+        Ok(()) => {
+            println!("[GhostLink-Rust] test_send: OK, sent {} bytes to {}", test_data.len(), addr);
+            0
+        }
+        Err(e) => {
+            println!("[GhostLink-Rust] test_send: FAILED to send to {}: {}", addr, e);
+            -4
+        }
+    }
+}
+
+/// Set the local IP address for the session (used in token generation).
+/// ip: null-terminated IP string (e.g., "192.168.2.5")
+#[no_mangle]
+pub extern "C" fn ghostlink_set_local_ip(
+    session: *mut GhostCallSession,
+    ip: *const c_char,
+) -> c_int {
+    if session.is_null() || ip.is_null() {
+        return -1;
+    }
+    let s = unsafe { &mut *session };
+    let ip_str = match unsafe { CStr::from_ptr(ip) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -2,
+    };
+    s.local_ip = Some(ip_str);
+    0
 }
 
 /// Accept an incoming call from a ConnectionToken JSON
@@ -225,6 +365,9 @@ pub extern "C" fn ghostlink_accept_call(
     remote_addr: *const u8,
     token_json: *const c_char,
     call_id_out: *mut c_char,
+    media_cb: Option<MediaCallback>,
+    state_cb: Option<StateCallback>,
+    user_data: *mut std::ffi::c_void,
 ) -> *mut GhostCallSession {
     if transport.is_null() || local_addr.is_null() || remote_addr.is_null() || token_json.is_null() {
         return ptr::null_mut();
@@ -273,10 +416,134 @@ pub extern "C" fn ghostlink_accept_call(
     ));
 
     match result {
-        Ok((session, _event_rx)) => {
-            Box::into_raw(Box::new(GhostCallSession { session, rt }))
+        Ok((session, event_rx)) => {
+            // Auto-transition to Connected state since path probing is not yet implemented
+            // Start receiving UDP packets — MUST be inside block_on for tokio context
+            rt.block_on(async {
+                session.set_state(CallState::Connected).await;
+                session.start_recv_loop();
+            });
+
+            let mut handle = Box::new(GhostCallSession {
+                session,
+                rt,
+                media_cb,
+                state_cb,
+                user_data,
+                local_ip: None,
+                forward_handle: None,
+            });
+
+            // Spawn event forwarding task
+            let session_ptr = &*handle as *const GhostCallSession as usize;
+            let fwd_handle = handle.rt.spawn(forward_events(event_rx, session_ptr));
+            handle.forward_handle = Some(fwd_handle);
+
+            Box::into_raw(handle)
         }
         Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Set call state to Connected (for testing or when signaling confirms connection)
+#[no_mangle]
+pub extern "C" fn ghostlink_set_connected(session: *mut GhostCallSession) -> c_int {
+    if session.is_null() {
+        return -1;
+    }
+    let s = unsafe { &*session };
+    s.rt.block_on(s.session.set_state(CallState::Connected));
+    0
+}
+
+/// Add a remote endpoint path for media transport.
+/// ip: null-terminated IP string (e.g., "192.168.2.5")
+/// port: remote port number
+/// Returns 0 on success
+#[no_mangle]
+pub extern "C" fn ghostlink_add_path(
+    session: *mut GhostCallSession,
+    ip: *const c_char,
+    port: c_uint,
+) -> c_int {
+    if session.is_null() || ip.is_null() {
+        return -1;
+    }
+    let s = unsafe { &*session };
+    let ip_str = match unsafe { CStr::from_ptr(ip) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return -2,
+    };
+    let addr: SocketAddr = match format!("{}:{}", ip_str, port).parse() {
+        Ok(a) => a,
+        Err(_) => return -3,
+    };
+    s.session.add_path(addr);
+    info!("Added path to {}:{}", ip_str, port);
+    0
+}
+
+/// Register media data callback
+#[no_mangle]
+pub extern "C" fn ghostlink_on_media(
+    session: *mut GhostCallSession,
+    callback: MediaCallback,
+    user_data: *mut std::ffi::c_void,
+) {
+    if session.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    s.media_cb = Some(callback);
+    s.user_data = user_data;
+}
+
+/// Register state change callback
+#[no_mangle]
+pub extern "C" fn ghostlink_on_state(
+    session: *mut GhostCallSession,
+    callback: StateCallback,
+    user_data: *mut std::ffi::c_void,
+) {
+    if session.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    s.state_cb = Some(callback);
+}
+
+/// Background task to forward events from the session to callbacks
+async fn forward_events(
+    mut event_rx: tokio::sync::mpsc::UnboundedReceiver<CallEvent>,
+    session_ptr: usize,
+) {
+    while let Some(event) = event_rx.recv().await {
+        // Safety: we hold a raw pointer to the session. The session must outlive this task.
+        let session_ref = unsafe { &*(session_ptr as *const GhostCallSession) };
+
+        match event {
+            CallEvent::MediaReceived { data } => {
+                rust_log(&format!("forward_events: MediaReceived {} bytes, cb={}", data.len(), session_ref.media_cb.is_some()));
+                if let Some(cb) = session_ref.media_cb {
+                    cb(data.as_ptr(), data.len() as c_int, session_ref.user_data);
+                } else {
+                    rust_log("forward_events: WARNING media callback not set!");
+                }
+            }
+            CallEvent::StateChanged(state) => {
+                if let Some(cb) = session_ref.state_cb {
+                    let state_int = match state {
+                        CallState::Initializing => 0,
+                        CallState::Ringing => 1,
+                        CallState::Connecting => 2,
+                        CallState::Connected => 3,
+                        CallState::Ended => 4,
+                    };
+                    cb(state_int, session_ref.user_data);
+                }
+            }
+            _ => {} // Ignore other events for now
+        }
     }
 }
 
@@ -289,14 +556,19 @@ pub extern "C" fn ghostlink_send_media(
     data_len: c_int,
 ) -> c_int {
     if session.is_null() || data.is_null() || data_len <= 0 {
+        warn!("ghostlink_send_media: null pointer or zero length");
         return -1;
     }
     let s = unsafe { &mut *session };
     let bytes = unsafe { std::slice::from_raw_parts(data, data_len as usize) };
 
-    match s.rt.block_on(s.session.send_media(bytes)) {
+    // Send raw encrypted data directly via UDP (skip DnaPacket to avoid truncation)
+    match s.rt.block_on(s.session.send_media_raw(bytes)) {
         Ok(()) => 0,
-        Err(_) => -2,
+        Err(e) => {
+            rust_log(&format!("send_media FAILED: {}", e));
+            -2
+        }
     }
 }
 
@@ -346,7 +618,15 @@ pub extern "C" fn ghostlink_hangup(session: *mut GhostCallSession, reason: *cons
 #[no_mangle]
 pub extern "C" fn ghostlink_call_free(session: *mut GhostCallSession) {
     if !session.is_null() {
-        unsafe { drop(Box::from_raw(session)); }
+        unsafe {
+            let mut s = Box::from_raw(session);
+            // Abort the forward_events task before dropping the session
+            if let Some(h) = s.forward_handle.take() {
+                h.abort();
+            }
+            // Drop the session (this frees the memory)
+            drop(s);
+        }
     }
 }
 

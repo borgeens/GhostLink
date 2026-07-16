@@ -55,3 +55,6 @@ bloomfilter = "1"
 
 # Networking
 socket2 = "0.5"
+
+# System calls
+libc = "0.2"

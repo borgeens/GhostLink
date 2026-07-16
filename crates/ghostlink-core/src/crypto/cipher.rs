@@ -39,6 +39,11 @@ impl Cipher {
         &self.key
     }
 
+    /// Create a new Cipher sharing the same key (for use in separate tasks)
+    pub fn clone_shared(&self) -> Self {
+        Self::new(&self.key)
+    }
+
     /// Generate a random 32-byte key
     pub fn generate_key() -> [u8; 32] {
         use rand::RngCore;

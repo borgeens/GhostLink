@@ -38,6 +38,19 @@ impl UdpTransport {
         let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
         Self::bind(addr).await
     }
+
+    /// Get the raw file descriptor and set it to blocking mode for recv_loop
+    #[cfg(unix)]
+    pub fn raw_fd_blocking(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.socket.as_raw_fd();
+        // Set to blocking mode (tokio sets non-blocking)
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+        fd
+    }
 }
 
 impl Transport for UdpTransport {
@@ -49,12 +62,12 @@ impl Transport for UdpTransport {
                 return Err(TransportError::Closed);
             }
             match self.socket.send_to(data, addr).await {
-                Ok(_) => {
-                    debug!("Sent {} bytes to {}", data.len(), addr);
+                Ok(n) => {
+                    println!("[GhostLink-Rust] UDP send_to: {} bytes → {} (from {})", n, addr, self.local_addr);
                     Ok(())
                 }
                 Err(e) => {
-                    warn!("Failed to send to {}: {}", addr, e);
+                    println!("[GhostLink-Rust] UDP send_to FAILED: {} → {}: {}", self.local_addr, addr, e);
                     Err(TransportError::Io(e.to_string()))
                 }
             }
@@ -65,16 +78,18 @@ impl Transport for UdpTransport {
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Bytes, SocketAddr), TransportError>> + Send + '_>>
     {
         Box::pin(async move {
-            // Pre-allocated buffer on stack (fits most packets)
             let mut buf = [0u8; 2048];
             tokio::select! {
                 result = self.socket.recv_from(&mut buf) => {
                     match result {
                         Ok((len, from)) => {
-                            debug!("Received {} bytes from {}", len, from);
+                            println!("[GhostLink-Rust] UDP recv_from: {} bytes from {} (on {})", len, from, self.local_addr);
                             Ok((Bytes::copy_from_slice(&buf[..len]), from))
                         }
-                        Err(e) => Err(TransportError::Io(e.to_string()))
+                        Err(e) => {
+                            println!("[GhostLink-Rust] UDP recv_from ERROR on {}: {}", self.local_addr, e);
+                            Err(TransportError::Io(e.to_string()))
+                        }
                     }
                 }
                 _ = self.close_notify.notified() => {

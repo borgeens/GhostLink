@@ -29,6 +29,7 @@ reed-solomon-erasure = { workspace = true }
 bloomfilter = { workspace = true }
 socket2 = { workspace = true }
 async-trait = "0.1"
+libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "macros"] }
