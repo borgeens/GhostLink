@@ -1,6 +1,5 @@
-use bytes::Bytes;
 use super::dictionary::Codebook;
-use super::entry::{CodebookFrame, CodeReference, EntryType};
+use super::entry::{CodebookFrame, EntryType};
 
 /// Codebook-aware codec: encodes raw media into codebook frames,
 /// decodes codebook frames back to raw media.
@@ -89,7 +88,7 @@ impl CodebookCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codebook::entry::CodeEntry;
+    use crate::codebook::entry::{CodeEntry, EntryType};
 
     #[test]
     fn test_encode_decode_audio_exact() {

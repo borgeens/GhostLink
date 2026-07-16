@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
-use tracing::{info, warn};
+use tracing::info;
 
-use super::channel::{Channel, ChannelDirection, ChannelType, ChannelEvent};
+use super::channel::{Channel, ChannelType, ChannelEvent};
 use crate::transport::TransportError;
 
 /// DuplexTransport: manages multiple independent channels.
@@ -117,7 +117,7 @@ impl DuplexTransport {
         let inbound = self.inbound.read().await;
         for (ch_type, channel) in inbound.iter() {
             let ch = channel.clone();
-            let t = *ch_type;
+            let _t = *ch_type;
             tokio::spawn(async move {
                 ch.run_recv_loop().await;
             });

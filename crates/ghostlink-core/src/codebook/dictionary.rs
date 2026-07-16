@@ -1,6 +1,5 @@
-use std::collections::HashMap;
 use dashmap::DashMap;
-use tracing::{debug, info};
+use tracing::info;
 
 use super::entry::{CodeEntry, CodeReference, EntryType};
 
